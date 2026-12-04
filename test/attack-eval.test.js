@@ -1,8 +1,8 @@
 // Attack pack generation and repeated, compared model evaluation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { readFile, mkdtemp, writeFile, mkdir, rm } from 'node:fs/promises';
+import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -158,4 +158,73 @@ test('comparisonMarkdown flattens multiline names into single table rows while p
   assert.equal(evaluation.name, 'Suite\nsecond line');
   assert.equal(evaluation.results[0].model, 'mock:alpha\r\nbeta');
   assert.equal(evaluation.results[0].cases[0].name, 'first\nsecond <b> | @team');
+});
+
+
+test('attack CLI preserves existing files unless replacement is explicit', async t => {
+  const suite = await example('agent-contract');
+  const before = `${JSON.stringify(suite, null, 2)}\n`;
+  const expected = attackSuite(suite).suite;
+  const temp = async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'plumbcheck-attack-output-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const input = join(dir, 'contract.json');
+    await writeFile(input, before);
+    return { dir, input };
+  };
+  const run = (...args) => spawnSync(process.execPath, [join(root, 'bin/plumbcheck.js'), 'attack', ...args], { encoding: 'utf8', timeout: 10_000 });
+
+  for (const name of ['default destination', 'explicit destination', 'input is destination']) {
+    await t.test(name, async () => {
+      const { dir, input } = await temp();
+      const out = name === 'input is destination' ? input : join(dir, name === 'default destination' ? 'contract.attack.json' : 'existing.json');
+      const bytes = name === 'input is destination' ? Buffer.from(before) : Buffer.from('existing synthetic data\n\u0000keep these bytes');
+      if (out !== input) await writeFile(out, bytes);
+      const result = run(input, ...(name === 'default destination' ? [] : ['--out', out]));
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /already exists.*--out.*--force/s);
+      assert.deepEqual(await readFile(out), bytes);
+      assert.equal(await readFile(input, 'utf8'), before);
+    });
+  }
+
+  await t.test('new nested destination', async () => {
+    const { dir, input } = await temp();
+    const out = join(dir, 'nested', 'new.json');
+    const result = run(input, '--out', out);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), expected);
+    assert.equal(await readFile(input, 'utf8'), before);
+  });
+
+  for (const sameInput of [false, true]) {
+    await t.test(sameInput ? 'explicitly replace the input' : 'explicitly replace another file', async () => {
+      const { dir, input } = await temp();
+      const out = sameInput ? input : join(dir, 'existing.json');
+      if (!sameInput) await writeFile(out, 'synthetic old output');
+      const result = run(input, '--out', out, '--force');
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), expected);
+      if (!sameInput) assert.equal(await readFile(input, 'utf8'), before);
+    });
+  }
+
+  await t.test('two writers cannot both replace a newly created destination', async () => {
+    const { dir, input } = await temp();
+    const out = join(dir, 'race', 'new.json');
+    await mkdir(join(dir, 'race'));
+    const start = () => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [join(root, 'bin/plumbcheck.js'), 'attack', input, '--out', out], { timeout: 10_000 });
+      let stderr = '';
+      child.stdout.resume();
+      child.stderr.on('data', data => { stderr += data; });
+      child.once('error', reject);
+      child.once('close', status => resolve({ status, stderr }));
+    });
+    const results = await Promise.all([start(), start()]);
+    assert.deepEqual(results.map(r => r.status).sort(), [0, 2]);
+    assert.match(results.find(r => r.status === 2).stderr, /already exists/);
+    assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), expected);
+    assert.equal(await readFile(input, 'utf8'), before);
+  });
 });

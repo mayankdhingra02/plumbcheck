@@ -4,6 +4,9 @@ All notable changes to PlumbCheck are listed here. The project follows [Semantic
 
 ## [Unreleased]
 
+### Fixed
+- `plumbcheck attack` preserves existing output files by default, including the input contract when it is also the destination. Use `--out` to choose a new file or `--force` to deliberately replace one.
+
 ## [1.3.2] - 2026-12-03
 
 More examples, setup guides for more assistants, and easier to find on npm and PyPI.
