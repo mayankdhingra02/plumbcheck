@@ -88,7 +88,7 @@
     "test:probe": "node scripts/probe-model.mjs",
     "triage": "node scripts/triage.mjs",
     "record:example": "node bin/plumbcheck.js record --agent examples/customer-support/support-agent.js --tools examples/customer-support/sandbox-tools.js --input-json \"{\\\"orderId\\\":\\\"ORD-1042\\\",\\\"sendUpdate\\\":true}\" --out reports/recorded/contract.json",
-    "attack:example": "node bin/plumbcheck.js attack examples/customer-support/agent-contract.json --out reports/attack/contract.json && node bin/plumbcheck.js run reports/attack/contract.json --agent examples/customer-support/support-agent.js --out reports/attack",
+    "attack:example": "node bin/plumbcheck.js attack examples/customer-support/agent-contract.json --out reports/attack/contract.json --force && node bin/plumbcheck.js run reports/attack/contract.json --agent examples/customer-support/support-agent.js --out reports/attack",
     "test:frameworks": "npm --prefix compat/frameworks test",
     "site:build": "node scripts/build-site.mjs",
     "python:build": "node scripts/build-python.mjs"
