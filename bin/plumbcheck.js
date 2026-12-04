@@ -225,7 +225,24 @@ async function evaluate(args) {
   const task = opts.task ?? suite.description ?? 'Complete the request using the provided tools.';
   const models = opts.models.map(spec => parseModelSpec(spec, { baseURL: opts.baseURL }));
   console.error(`PlumbCheck eval: ${models.length} model(s) × ${opts.repeat} run(s) × ${suite.cases.length} case(s). Each case and its fixture responses are sent to the model; hosted providers use your API quota. Tools stay simulated.`);
-  const evaluation = await evaluateModels({ suite, task, models, repeat: opts.repeat, limits, onProgress: p => console.error(`  ${p.model} run ${p.run}/${p.of}`) });
+  const controller = new AbortController();
+  let interrupted;
+  const interrupt = name => { if (!controller.signal.aborted) { interrupted = name; controller.abort(); } };
+  const onInterrupt = () => interrupt('SIGINT'), onTerminate = () => interrupt('SIGTERM');
+  process.on('SIGINT', onInterrupt);
+  process.on('SIGTERM', onTerminate);
+  let evaluation;
+  try {
+    evaluation = await evaluateModels({ suite, task, models, repeat: opts.repeat, limits, signal: controller.signal, onProgress: p => console.error(`  ${p.model} run ${p.run}/${p.of}`) });
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    console.error(`PlumbCheck eval: interrupted by ${interrupted}; no comparison or job summary was written.`);
+    process.exitCode = interrupted === 'SIGINT' ? 130 : 143;
+    return;
+  } finally {
+    process.removeListener('SIGINT', onInterrupt);
+    process.removeListener('SIGTERM', onTerminate);
+  }
   for (const result of evaluation.results) for (const error of result.errors) console.error(`  ${result.model}: a run failed: ${error}`);
   const markdown = comparisonMarkdown(evaluation);
   if (opts.out) {

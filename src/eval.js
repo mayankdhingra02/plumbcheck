@@ -16,13 +16,31 @@ export function parseModelSpec(spec, { baseURL, env = process.env } = {}) {
   return { label: spec, connection, apiKey };
 }
 
+// Stop waiting even when an injected runner ignores cancellation. The runner still
+// receives the combined signal so cooperative work (including provider fetches) stops.
+async function cancellableRun(run, args, signal) {
+  signal?.throwIfAborted();
+  if (!signal) return run(args);
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => { signal.throwIfAborted(); return run(args); }), aborted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 /**
  * Run a contract against each model `repeat` times. Model output varies between runs,
  * so the pass rate per case is the useful number. `runModel` is injectable for tests.
  */
-export async function evaluateModels({ suite, task, models, repeat = 3, limits = DEFAULT_LIMITS, runModel, onProgress = () => {} }) {
+export async function evaluateModels({ suite, task, models, repeat = 3, limits = DEFAULT_LIMITS, runModel, onProgress = () => {}, signal }) {
   if (!Number.isInteger(repeat) || repeat < 1 || repeat > 50) throw new Error('--repeat must be an integer from 1 to 50.');
   if (!models.length) throw new Error('Add at least one --model provider:model.');
+  signal?.throwIfAborted();
   const run = runModel ?? (async args => (await import('./model-agent.js')).runModelProject(args));
   // `limits` are per case. One model run covers every case and shares one deadline and
   // one output-token budget, so scale those two with the number of cases: otherwise a
@@ -33,12 +51,17 @@ export async function evaluateModels({ suite, task, models, repeat = 3, limits =
   for (const model of models) {
     const runs = [];
     for (let i = 0; i < repeat; i++) {
+      signal?.throwIfAborted();
       onProgress({ model: model.label, run: i + 1, of: repeat });
+      signal?.throwIfAborted();
       const started = Date.now();
       try {
-        const report = await run({ project: { task, contract: suite }, connection: model.connection, apiKey: model.apiKey, limits: runLimits, signal: AbortSignal.timeout(runLimits.timeoutMs) });
+        const timeout = AbortSignal.timeout(runLimits.timeoutMs);
+        const report = await cancellableRun(run, { project: { task, contract: suite }, connection: model.connection, apiKey: model.apiKey, limits: runLimits, signal: signal ? AbortSignal.any([signal, timeout]) : timeout }, signal);
+        signal?.throwIfAborted();
         runs.push({ ok: true, durationMs: Date.now() - started, cases: report.cases.map(c => ({ name: c.name, passed: c.passed, codes: c.failures.map(f => f.code), messages: c.failures.map(f => String(f.message ?? '').slice(0, 300)) })) });
       } catch (error) {
+        signal?.throwIfAborted();
         runs.push({ ok: false, durationMs: Date.now() - started, error: String(error?.message ?? error).slice(0, 300) });
       }
     }

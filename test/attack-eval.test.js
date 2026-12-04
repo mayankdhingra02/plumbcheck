@@ -1,8 +1,9 @@
 // Attack pack generation and repeated, compared model evaluation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { readFile, mkdtemp, writeFile, mkdir, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -158,4 +159,100 @@ test('comparisonMarkdown flattens multiline names into single table rows while p
   assert.equal(evaluation.name, 'Suite\nsecond line');
   assert.equal(evaluation.results[0].model, 'mock:alpha\r\nbeta');
   assert.equal(evaluation.results[0].cases[0].name, 'first\nsecond <b> | @team');
+});
+
+
+test('eval cancellation stops the active attempt and does not schedule another', async t => {
+  const suite = { version: 1, name: 'Cancellation', cases: [{ name: 'One', fixtures: [] }] };
+  const models = ['first', 'second'].map(label => ({ label, connection: { provider: 'ollama' } }));
+  const report = { cases: [{ name: 'One', passed: true, failures: [] }] };
+  const options = { suite, task: 'Synthetic task', models, repeat: 2 };
+  const bounded = async promise => {
+    let timer;
+    try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('cancellation did not settle')), 500); })]); }
+    finally { clearTimeout(timer); }
+  };
+
+  await t.test('already aborted', async () => {
+    const controller = new AbortController(), reason = new Error('synthetic cancellation');
+    controller.abort(reason);
+    let calls = 0, progress = 0;
+    await assert.rejects(() => bounded(evaluateModels({ ...options, signal: controller.signal, onProgress: () => progress++, runModel: async () => { calls++; return report; } })), error => error === reason);
+    assert.equal(calls, 0); assert.equal(progress, 0);
+  });
+
+  for (const honorsSignal of [true, false]) {
+    await t.test(honorsSignal ? 'active runner observes cancellation' : 'uncooperative runner cannot keep evaluation pending', async () => {
+      const controller = new AbortController(), reason = new Error('synthetic cancellation');
+      const started = Promise.withResolvers();
+      let calls = 0, activeSignal;
+      const result = evaluateModels({ ...options, signal: controller.signal, runModel: ({ signal }) => {
+        calls++; activeSignal = signal; started.resolve();
+        return new Promise((_, reject) => { if (honorsSignal) signal.addEventListener('abort', () => reject(signal.reason), { once: true }); });
+      } });
+      await started.promise;
+      controller.abort(reason);
+      await assert.rejects(() => bounded(result), error => error === reason);
+      assert.equal(activeSignal.aborted, true); assert.equal(calls, 1);
+    });
+  }
+
+  await t.test('abort during progress does not start the announced run', async () => {
+    const controller = new AbortController(), reason = new Error('synthetic cancellation');
+    let calls = 0;
+    await assert.rejects(() => evaluateModels({ ...options, signal: controller.signal, onProgress: () => controller.abort(reason), runModel: async () => { calls++; return report; } }), error => error === reason);
+    assert.equal(calls, 0);
+  });
+
+  await t.test('abort before a runner returns cannot become a completed comparison', async () => {
+    const controller = new AbortController(), reason = new Error('synthetic cancellation');
+    let calls = 0;
+    await assert.rejects(() => evaluateModels({ ...options, signal: controller.signal, runModel: async () => { calls++; controller.abort(reason); return report; } }), error => error === reason);
+    assert.equal(calls, 1);
+  });
+
+  await t.test('per-run timeouts remain model errors rather than caller cancellation', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await bounded(evaluateModels({ ...options, models: models.slice(0, 1), signal: controller.signal, limits: { timeoutMs: 10, maxSteps: 1, maxOutputTokens: 1, maxTotalOutputTokens: 1 }, runModel: ({ signal }) => new Promise((_, reject) => { calls++; signal.addEventListener('abort', () => reject(signal.reason), { once: true }); }) }));
+    assert.equal(calls, 2); assert.equal(result.results[0].errors.length, 2); assert.equal(controller.signal.aborted, false);
+  });
+
+  await t.test('an un-aborted signal preserves successful repeats and models', async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await evaluateModels({ ...options, signal: controller.signal, runModel: async () => { calls++; return report; } });
+    assert.equal(calls, 4); assert.ok(result.results.every(r => r.passRate === 1)); assert.equal(controller.signal.aborted, false);
+  });
+});
+
+test('eval CLI interruption aborts the local provider and preserves existing reports', { skip: process.platform === 'win32' ? 'Programmatic POSIX signals are not delivered to Windows child handlers.' : false }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plumbcheck-eval-cancel-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'suite.json');
+  await writeFile(file, JSON.stringify({ version: 1, name: 'Synthetic cancellation', policies: { allow: [] }, cases: [{ name: 'No calls', fixtures: [], expect: { output: 'done' } }] }));
+  let requests = 0, ready, disconnected;
+  const server = createServer((request, response) => { requests++; request.resume(); response.once('close', () => disconnected.resolve()); ready.resolve(); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  for (const [signal, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    ready = Promise.withResolvers(); disconnected = Promise.withResolvers(); requests = 0;
+    const out = join(dir, signal), summary = join(dir, signal + '-summary.md');
+    await mkdir(out); await writeFile(join(out, 'comparison.json'), 'existing synthetic JSON'); await writeFile(join(out, 'comparison.md'), 'existing synthetic Markdown'); await writeFile(summary, 'existing synthetic summary');
+    const child = spawn(process.execPath, [join(root, 'bin/plumbcheck.js'), 'eval', file, '--model', 'compatible:synthetic', '--base-url', `http://127.0.0.1:${server.address().port}/v1`, '--repeat', '3', '--min-pass-rate', '0', '--summary', '--out', out], { timeout: 5000, killSignal: 'SIGKILL', env: { ...process.env, OPENAI_API_KEY: '', ANTHROPIC_API_KEY: '', GOOGLE_GENERATIVE_AI_API_KEY: '', PLUMBCHECK_API_KEY: '', GITHUB_STEP_SUMMARY: summary } });
+    let stderr = '';
+    child.stdout.resume(); child.stderr.on('data', data => { stderr += data; });
+    const exited = new Promise((resolve, reject) => { child.once('error', reject); child.once('close', (code, endedBy) => resolve({ code, endedBy })); });
+    await Promise.race([ready.promise, exited.then(result => { throw new Error(`CLI exited before request: ${JSON.stringify(result)} ${stderr}`); })]);
+    child.kill(signal);
+    assert.deepEqual(await exited, { code: expectedCode, endedBy: null }, stderr);
+    assert.match(stderr, new RegExp(`interrupted by ${signal}.*no comparison`, 'i'));
+    let disconnectTimer;
+    try { await Promise.race([disconnected.promise, new Promise((_, reject) => { disconnectTimer = setTimeout(() => reject(new Error('provider request did not disconnect')), 1000); })]); }
+    finally { clearTimeout(disconnectTimer); }
+    assert.equal(requests, 1, 'no further repeat or model is requested');
+    assert.equal(await readFile(join(out, 'comparison.json'), 'utf8'), 'existing synthetic JSON');
+    assert.equal(await readFile(join(out, 'comparison.md'), 'utf8'), 'existing synthetic Markdown');
+    assert.equal(await readFile(summary, 'utf8'), 'existing synthetic summary');
+  }
 });
