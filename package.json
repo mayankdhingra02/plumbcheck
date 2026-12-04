@@ -124,15 +124,15 @@
     "automation"
   ],
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.110",
-    "@ai-sdk/google": "4.0.128",
-    "@ai-sdk/openai": "4.0.125",
+    "@ai-sdk/anthropic": "4.0.112",
+    "@ai-sdk/google": "4.0.129",
+    "@ai-sdk/openai": "4.0.126",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "ai": "7.0.183",
+    "ai": "7.0.186",
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@anthropic-ai/sdk": "1.14.0",
+    "@anthropic-ai/sdk": "1.15.0",
     "ajv": "8.20.0",
     "esbuild": "0.28.2",
     "jsdom": "31.0.1"

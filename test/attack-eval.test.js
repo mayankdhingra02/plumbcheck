@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, mkdtemp, writeFile, mkdir, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -227,4 +228,78 @@ test('attack CLI preserves existing files unless replacement is explicit', async
     assert.deepEqual(JSON.parse(await readFile(out, 'utf8')), expected);
     assert.equal(await readFile(input, 'utf8'), before);
   });
+});
+
+test('eval counts completed attempts separately from execution errors and assertion failures', async () => {
+  const suite = { version: 1, name: 'Completion', policies: { allow: [] }, cases: [{ name: 'Output', fixtures: [], expect: { output: 'done' } }] };
+  const models = [{ label: 'mock:completion', connection: { provider: 'ollama' } }];
+  const report = (passed, failures = []) => ({ cases: [{ name: 'Output', passed, failures }] });
+  for (const [name, outcomes, completed, rate, errors] of [
+    ['unavailable', [new Error('synthetic unavailable'), new Error('synthetic unavailable')], 0, 0, 2],
+    ['partial errors', [new Error('synthetic unavailable'), report(true)], 1, 0.5, 1],
+    ['completed assertions', [report(false, [{ code: 'OUTPUT_MISMATCH', message: 'synthetic mismatch' }])], 1, 0, 0],
+    ['reported execution errors', [report(false, [{ code: 'AGENT_ERROR', message: 'synthetic execution error' }])], 0, 0, 0],
+  ]) {
+    let index = 0;
+    const evaluation = await evaluateModels({ suite, task: 'Return done', models, repeat: outcomes.length, runModel: async () => {
+      const outcome = outcomes[index++];
+      if (outcome instanceof Error) throw outcome;
+      return outcome;
+    } });
+    const result = evaluation.results[0];
+    assert.equal(result.completedRuns, completed, name);
+    assert.equal(result.passRate, rate, name);
+    assert.equal(result.errors.length, errors, name);
+    assert.ok(comparisonMarkdown(evaluation).includes(`| Completed runs | ${completed}/${outcomes.length} |`), name);
+  }
+});
+
+test('eval requires all cases of an attempt to complete', async () => {
+  const suite = { version: 1, name: 'Two cases', cases: [{ name: 'One', fixtures: [] }, { name: 'Two', fixtures: [] }] };
+  const evaluation = await evaluateModels({ suite, task: 't', models: [{ label: 'mock', connection: { provider: 'ollama' } }], repeat: 2, runModel: async () => ({ cases: [
+    { name: 'One', passed: true, failures: [] },
+    { name: 'Two', passed: false, failures: [{ code: 'AGENT_ERROR', message: 'synthetic unavailable' }] },
+  ] }) });
+  assert.equal(evaluation.results[0].completedRuns, 0);
+  assert.equal(evaluation.results[0].passRate, 0.5);
+  assert.equal(evaluation.results[0].cases[1].codes.AGENT_ERROR, 2);
+  assert.match(comparisonMarkdown(evaluation), /AGENT_ERROR/);
+});
+
+test('eval CLI never accepts an unavailable model at threshold zero', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plumbcheck-eval-completion-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'suite.json');
+  await writeFile(file, JSON.stringify({ version: 1, name: 'CLI completion', policies: { allow: [] }, cases: [{ name: 'Output', fixtures: [], expect: { output: 'done' } }] }));
+  let statuses = [], requests = 0, replyText = 'done';
+  const server = createServer((request, response) => {
+    request.resume();
+    const status = statuses[requests++] ?? 503;
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(status === 200 ? { id: 'synthetic', object: 'chat.completion', created: 0, model: 'synthetic', choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(replyText) }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } } : { error: { message: 'synthetic unavailable' } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  for (const [name, responses, threshold, expectedCode, completed, rate, text = 'done'] of [
+    ['all errors', [503, 503], 0, 1, 0, 0],
+    ['partial meets threshold', [503, 200], 0.5, 0, 1, 0.5],
+    ['partial misses threshold', [503, 200], 0.75, 1, 1, 0.5],
+    ['completed assertion failures', [200, 200], 0, 0, 2, 0, 'wrong'],
+    ['assertions miss threshold', [200, 200], 1, 1, 2, 0, 'wrong'],
+  ]) {
+    statuses = responses; requests = 0; replyText = text;
+    const out = join(dir, name);
+    const child = spawn(process.execPath, [join(root, 'bin/plumbcheck.js'), 'eval', file, '--model', 'compatible:synthetic', '--base-url', `http://127.0.0.1:${server.address().port}/v1`, '--repeat', '2', '--min-pass-rate', String(threshold), '--out', out], { timeout: 10_000, env: { ...process.env, OPENAI_API_KEY: '', ANTHROPIC_API_KEY: '', GOOGLE_GENERATIVE_AI_API_KEY: '', PLUMBCHECK_API_KEY: '' } });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', data => { stdout += data; });
+    child.stderr.on('data', data => { stderr += data; });
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    assert.equal(code, expectedCode, `${name}: ${stderr}`);
+    const evaluation = JSON.parse(await readFile(join(out, 'comparison.json'), 'utf8'));
+    assert.equal(evaluation.results[0].completedRuns, completed, name);
+    assert.equal(evaluation.results[0].passRate, rate, name);
+    assert.equal(evaluation.results[0].cases[0].codes.AGENT_ERROR ?? 0, responses.filter(status => status !== 200).length, name);
+    assert.match(stdout, responses.includes(503) ? /AGENT_ERROR/ : /OUTPUT_MISMATCH/, name);
+    assert.equal(requests, 2, 'only the task-owned loopback provider is called');
+  }
 });
