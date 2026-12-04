@@ -238,7 +238,7 @@ async function evaluate(args) {
   if (opts.summary && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, markdown);
   console.log(`
 ${markdown}`);
-  process.exitCode = evaluation.results.every(r => r.passRate >= opts.minPassRate) ? 0 : 1;
+  process.exitCode = evaluation.results.every(r => r.completedRuns > 0 && r.passRate >= opts.minPassRate) ? 0 : 1;
 }
 
 main().catch((error) => { console.error(`PlumbCheck: ${error.message}`); process.exitCode = 2; });

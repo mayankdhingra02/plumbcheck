@@ -82,7 +82,8 @@ npx plumbcheck eval plumbcheck/agent-contract.json \
 - `--attack` evaluates the attack pack instead of the plain contract.
 - `--timeout` is seconds per case (default 120). The run deadline and the output-token budget scale with the number of cases, so slow local models and thinking models are not cut off part-way through a suite.
 - `--out` writes `comparison.json` (with one failure message per code and case) and `comparison.md`; `--summary` adds the table to a GitHub job summary.
-- Exit code 1 when any model's overall pass rate is below `--min-pass-rate` (default `1`).
+- Exit code 1 when any model's overall pass rate is below `--min-pass-rate` (default `1`), or when a requested model has no completed run. A completed run returns an outcome for every case without an execution error (`AGENT_ERROR`). Failed assertions still count as completed, so threshold `0` can accept them.
+- Errored attempts remain in the pass-rate denominator. Partially errored evaluations can pass only if each model has at least one completed run and meets the threshold; the errors remain visible in JSON and Markdown. `completedRuns` in `comparison.json` and the **Completed runs** row show how many attempts completed.
 
 A ready-made suite for comparing models is in [`examples/benchmark/tool-safety.json`](../examples/benchmark/tool-safety.json); results for local models are in [BENCHMARK.md](BENCHMARK.md).
 
