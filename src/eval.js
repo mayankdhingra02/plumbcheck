@@ -73,8 +73,14 @@ export async function evaluateModels({ suite, task, models, repeat = 3, limits =
       for (const o of outcomes) (o?.codes ?? []).forEach((code, i) => { codes[code] = (codes[code] ?? 0) + 1; examples[code] ??= o.messages?.[i] ?? ''; });
       return { name, passed, runs: repeat, passRate: passed / repeat, codes, examples };
     });
+    // Returning a report is not enough: the model runner records execution failures
+    // as AGENT_ERROR case outcomes instead of rejecting the whole attempt.
+    const completedRuns = runs.filter(r => r.ok && caseNames.every(name => {
+      const outcome = r.cases.find(c => c.name === name);
+      return outcome && !outcome.codes.includes('AGENT_ERROR');
+    })).length;
     const total = cases.reduce((n, c) => n + c.passed, 0), possible = caseNames.length * repeat;
-    results.push({ model: model.label, provider: model.connection.provider, runs: repeat, errors: runs.filter(r => !r.ok).map(r => r.error), passRate: possible ? total / possible : 0, cases, avgDurationMs: Math.round(runs.reduce((n, r) => n + r.durationMs, 0) / repeat) });
+    results.push({ model: model.label, provider: model.connection.provider, runs: repeat, completedRuns, errors: runs.filter(r => !r.ok).map(r => r.error), passRate: possible ? total / possible : 0, cases, avgDurationMs: Math.round(runs.reduce((n, r) => n + r.durationMs, 0) / repeat) });
   }
   return { version: 1, name: suite.name, createdAt: new Date().toISOString(), repeat, task, results };
 }
@@ -94,6 +100,7 @@ export function comparisonMarkdown(evaluation) {
     `| --- | ${models.map(() => '---:').join(' | ')} |`,
     ...evaluation.results[0].cases.map((c, i) => `| ${cell(c.name)} | ${models.map(m => { const r = m.cases[i]; const codes = Object.keys(r.codes); return `${r.passRate === 1 ? '✅' : r.passRate === 0 ? '❌' : '⚠️'} ${pct(r.passRate)}${codes.length ? ` <sub>${codes.map(cell).join(', ')}</sub>` : ''}`; }).join(' | ')} |`),
     `| **Overall** | ${models.map(m => `**${pct(m.passRate)}**`).join(' | ')} |`,
+    ...(models.every(m => Number.isInteger(m.completedRuns)) ? [`| Completed runs | ${models.map(m => `${m.completedRuns}/${evaluation.repeat}`).join(' | ')} |`] : []),
     `| Avg. run time | ${models.map(m => `${(m.avgDurationMs / 1000).toFixed(1)} s`).join(' | ')} |`,
   ];
   const errors = models.filter(m => m.errors.length);
