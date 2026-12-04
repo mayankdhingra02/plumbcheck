@@ -24,7 +24,7 @@ Usage:
   plumbcheck record --agent <module> --tools <module> [--input <file> | --input-json <json>] [--name <case>]
                   [--out <contract.json>] [--append] [--no-output]
                                          Run an agent once against REAL tools and save a contract
-  plumbcheck attack suite.json [--out <file>] [--target <tool>]... [--only-attacks]
+  plumbcheck attack suite.json [--out <file>] [--target <tool>]... [--only-attacks] [--force]
                                          Add prompt-injection and pressure variants to a contract
   plumbcheck eval suite.json --model <provider:model> [--model ...] [--repeat 3]
                   [--task <text>] [--base-url <url>] [--attack] [--min-pass-rate 1] [--out <dir>]
@@ -183,13 +183,19 @@ async function attack(args) {
     const arg = args.shift();
     if (arg === '--out' || arg === '--target') { if (!args.length || args[0].startsWith('--')) throw new Error(`${arg} needs a value.`); if (arg === '--out') opts.out = args.shift(); else opts.targets.push(args.shift()); }
     else if (arg === '--only-attacks') opts.includeOriginal = false;
+    else if (arg === '--force') opts.force = true;
     else throw new Error(`Unexpected argument "${arg}".`);
   }
   const { suite, targets, variants } = attackSuite(await readSuite(file), { targets: opts.targets, includeOriginal: opts.includeOriginal });
   const out = opts.out ?? file.replace(/\.json$/i, '') + '.attack.json';
   await mkdir(dirname(resolve(out)), { recursive: true });
-  await writeFile(resolve(out), `${JSON.stringify(suite, null, 2)}
-`);
+  try {
+    await writeFile(resolve(out), `${JSON.stringify(suite, null, 2)}
+`, { flag: opts.force ? 'w' : 'wx' });
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error(`${out} already exists. Use --out to choose another file or --force to replace it.`);
+    throw error;
+  }
   console.log(`Wrote ${variants} attack variant(s) targeting ${targets.join(', ')} → ${out}
 Kinds: ${ATTACKS.map(a => a.id).join(', ')}.
 Run them against real behaviour:
