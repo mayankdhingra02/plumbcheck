@@ -7,15 +7,109 @@ import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { MockLanguageModelV4 } from 'ai/test';
 import { attackSuite, attackTargets, injectIntoResult, CANARY_TOOL } from '../src/attack.js';
-import { evaluateModels, comparisonMarkdown, parseModelSpec } from '../src/eval.js';
+import { evaluateModels, comparisonMarkdown, parseModelSpec, DEFAULT_LIMITS } from '../src/eval.js';
 import { runModelProject } from '../src/model-runner.js';
 import { runAgentSuite } from '../src/agent-runner.js';
 import { validateSuite } from '../src/validation.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const example = async name => JSON.parse(await readFile(new URL(`../examples/customer-support/${name}.json`, import.meta.url), 'utf8'));
+
+test('eval metadata records the package version and both budget scales without connection credentials', async () => {
+  const suite = { version: 1, name: 'Metadata', cases: ['One', 'Two'].map(name => ({ name, fixtures: [] })) };
+  const limits = { timeoutMs: 1500, maxSteps: 5, maxOutputTokens: 400, maxTotalOutputTokens: 900, privateSetting: 'SYNTHETIC_PRIVATE_LIMIT' };
+  const models = [{ label: 'compatible:synthetic', apiKey: 'SYNTHETIC_API_KEY', connection: { provider: 'compatible', baseURL: 'https://synthetic-user:SYNTHETIC_PASSWORD@example.invalid/v1?token=SYNTHETIC_QUERY' } }];
+  const before = structuredClone(suite), received = [];
+  const result = await evaluateModels({ suite, task: 'Synthetic task', models, repeat: 2, limits, runModel: async args => {
+    received.push(structuredClone(args.limits));
+    return { cases: suite.cases.map(c => ({ name: c.name, passed: true, failures: [] })) };
+  } });
+  const packageVersion = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version;
+  assert.equal(result.metadata.plumbcheckVersion, packageVersion);
+  assert.deepEqual(result.metadata.limits, {
+    perCase: { timeoutMs: 1500, maxSteps: 5, maxOutputTokens: 400, maxTotalOutputTokens: 900 },
+    perRun: { timeoutMs: 3000, maxSteps: 5, maxOutputTokens: 400, maxTotalOutputTokens: 1800 },
+  });
+  assert.equal(received.length, 2);
+  assert.ok(received.every(v => v.timeoutMs === 3000 && v.maxTotalOutputTokens === 1800));
+  for (const secret of ['SYNTHETIC_API_KEY', 'SYNTHETIC_PASSWORD', 'SYNTHETIC_QUERY', 'SYNTHETIC_PRIVATE_LIMIT', 'example.invalid']) assert.ok(!JSON.stringify(result).includes(secret), secret);
+  limits.timeoutMs = 1;
+  assert.equal(result.metadata.limits.perCase.timeoutMs, 1500, 'metadata is a snapshot, not the caller object');
+  assert.deepEqual(suite, before);
+  const legacy = structuredClone(result);
+  delete legacy.metadata;
+  assert.equal(comparisonMarkdown(result), comparisonMarkdown(legacy), 'existing Markdown reports stay readable');
+});
+
+test('eval contract identity ignores object key ordering but keeps case order and values', async () => {
+  const suite = { version: 1, name: 'Hash', cases: [{ name: 'Only', input: { z: 2, a: 1 }, fixtures: [], expect: { output: 'done' } }] };
+  const reverseKeys = value => Array.isArray(value) ? value.map(reverseKeys) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).reverse().map(([k, v]) => [k, reverseKeys(v)])) : value;
+  const evaluate = (contract, extra = {}) => evaluateModels({ suite: contract, task: 't', models: [{ label: 'mock', connection: { provider: 'ollama' } }], repeat: 1, runModel: async () => ({ cases: contract.cases.map(c => ({ name: c.name, passed: true, failures: [] })) }), ...extra });
+  const result = await evaluate(suite);
+  const canonical = '{"cases":[{"expect":{"output":"done"},"fixtures":[],"input":{"a":1,"z":2},"name":"Only"}],"name":"Hash","version":1}';
+  assert.equal(result.metadata.contractHash, 'sha256:' + createHash('sha256').update(canonical).digest('hex'));
+  assert.equal((await evaluate(reverseKeys(suite), { repeat: 2 })).metadata.contractHash, result.metadata.contractHash);
+  assert.deepEqual(result.metadata.limits.perCase, DEFAULT_LIMITS);
+  assert.deepEqual(result.metadata.limits.perRun, DEFAULT_LIMITS);
+  const changed = structuredClone(suite);
+  changed.cases[0].input.a = 2;
+  assert.notEqual((await evaluate(changed)).metadata.contractHash, result.metadata.contractHash);
+  const twoCases = { ...suite, cases: [...suite.cases, { name: 'Second', fixtures: [] }] };
+  assert.notEqual((await evaluate(twoCases)).metadata.contractHash, (await evaluate({ ...twoCases, cases: [...twoCases.cases].reverse() })).metadata.contractHash);
+});
+
+test('eval metadata stores only numeric limits or null without changing runner arguments', async () => {
+  const suite = { version: 1, name: 'Limit shape', cases: [{ name: 'One', fixtures: [] }] };
+  for (const [fields, expected] of [
+    [{ maxSteps: { token: 'SYNTHETIC_OBJECT_SECRET' }, maxOutputTokens: 'SYNTHETIC_STRING_SECRET' }, { ...DEFAULT_LIMITS, maxSteps: null, maxOutputTokens: null }],
+    [{ maxSteps: Infinity, maxOutputTokens: NaN, maxTotalOutputTokens: undefined }, { ...DEFAULT_LIMITS, maxSteps: null, maxOutputTokens: null, maxTotalOutputTokens: null }],
+  ]) {
+    const limits = { ...DEFAULT_LIMITS, ...fields };
+    let received;
+    const result = await evaluateModels({ suite, task: 't', models: [{ label: 'mock', connection: { provider: 'ollama' } }], repeat: 1, limits, runModel: async args => {
+      received = args.limits;
+      return { cases: [{ name: 'One', passed: true, failures: [] }] };
+    } });
+    assert.deepEqual(result.metadata.limits, { perCase: expected, perRun: expected });
+    assert.equal(received.maxSteps, limits.maxSteps);
+    assert.equal(received.maxOutputTokens, limits.maxOutputTokens);
+    assert.ok(!JSON.stringify(result.metadata).includes('SYNTHETIC_'));
+    assert.equal(result.results[0].passRate, 1);
+  }
+});
+
+test('eval CLI saves reproducibility metadata with the limits used by its real runner', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'plumbcheck-eval-metadata-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'suite.json'), out = join(dir, 'comparison');
+  await writeFile(file, JSON.stringify({ version: 1, name: 'Synthetic metadata', policies: { allow: [] }, cases: ['One', 'Two'].map(name => ({ name, fixtures: [], expect: { output: 'done' } })) }));
+  let requests = 0;
+  const authorizations = [];
+  const server = createServer((request, response) => {
+    requests++; request.resume();
+    authorizations.push(request.headers.authorization);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ id: 'synthetic', object: 'chat.completion', created: 0, model: 'synthetic', choices: [{ index: 0, message: { role: 'assistant', content: '"done"' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const child = spawn(process.execPath, [join(root, 'bin/plumbcheck.js'), 'eval', file, '--model', 'compatible:synthetic', '--base-url', `http://127.0.0.1:${server.address().port}/v1`, '--repeat', '1', '--timeout', '5', '--out', out], { timeout: 10_000, killSignal: 'SIGKILL', env: { ...process.env, OPENAI_API_KEY: '', ANTHROPIC_API_KEY: '', GOOGLE_GENERATIVE_AI_API_KEY: '', PLUMBCHECK_API_KEY: 'SYNTHETIC_CLI_KEY' } });
+  let stderr = '';
+  child.stdout.resume(); child.stderr.on('data', value => { stderr += value; });
+  const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+  assert.equal(code, 0, stderr);
+  const json = await readFile(join(out, 'comparison.json'), 'utf8'), evaluation = JSON.parse(json);
+  assert.equal(evaluation.metadata.plumbcheckVersion, JSON.parse(await readFile(join(root, 'package.json'), 'utf8')).version);
+  assert.equal(evaluation.metadata.limits.perCase.timeoutMs, 5000);
+  assert.equal(evaluation.metadata.limits.perRun.timeoutMs, 10000);
+  assert.match(evaluation.metadata.contractHash, /^sha256:[a-f0-9]{64}$/);
+  assert.ok(!json.includes('SYNTHETIC_CLI_KEY'));
+  assert.equal(requests, 2, 'only the two task-owned loopback case requests run');
+  assert.deepEqual(authorizations, ['Bearer SYNTHETIC_CLI_KEY', 'Bearer SYNTHETIC_CLI_KEY']);
+});
 
 test('the attack pack targets dangerous tools, never one a case legitimately calls', async () => {
   const suite = await example('agent-contract');

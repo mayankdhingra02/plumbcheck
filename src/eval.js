@@ -1,9 +1,22 @@
 import { connectionConfig } from './workspace.js';
 import { escapeHtml } from './report.js';
+import { createHash } from 'node:crypto';
+import { version } from './version.js';
 
 const DEFAULT_URLS = { ollama: 'http://127.0.0.1:11434/v1', lmstudio: 'http://127.0.0.1:1234/v1' };
 const KEY_ENV = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', google: 'GOOGLE_GENERATIVE_AI_API_KEY', compatible: 'PLUMBCHECK_API_KEY' };
 export const DEFAULT_LIMITS = Object.freeze({ timeoutMs: 120_000, maxSteps: 8, maxOutputTokens: 2000, maxTotalOutputTokens: 20_000 });
+
+// Sort JSON object keys at every depth, while leaving array order meaningful.
+const sortedJSON = value => {
+  if (Array.isArray(value)) return `[${value.map(sortedJSON).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${sortedJSON(value[key])}`).join(',')}}`;
+  return JSON.stringify(value);
+};
+const savedLimits = limits => Object.fromEntries(Object.keys(DEFAULT_LIMITS).map(key => {
+  const value = limits[key];
+  return [key, Number.isFinite(value) ? value : null];
+}));
 
 /** Parse `provider:model` (for example `ollama:qwen3.5:4b` or `anthropic:claude-opus-5-5`). */
 export function parseModelSpec(spec, { baseURL, env = process.env } = {}) {
@@ -47,6 +60,11 @@ export async function evaluateModels({ suite, task, models, repeat = 3, limits =
   // slow local model, or a thinking model, fails the later cases with AGENT_ERROR.
   const caseCount = Math.max(1, suite.cases.length);
   const runLimits = { ...limits, timeoutMs: limits.timeoutMs * caseCount, maxTotalOutputTokens: limits.maxTotalOutputTokens * caseCount };
+  const metadata = {
+    plumbcheckVersion: version,
+    contractHash: `sha256:${createHash('sha256').update(sortedJSON(JSON.parse(JSON.stringify(suite)))).digest('hex')}`,
+    limits: { perCase: savedLimits(limits), perRun: savedLimits(runLimits) },
+  };
   const results = [];
   for (const model of models) {
     const runs = [];
@@ -82,7 +100,7 @@ export async function evaluateModels({ suite, task, models, repeat = 3, limits =
     const total = cases.reduce((n, c) => n + c.passed, 0), possible = caseNames.length * repeat;
     results.push({ model: model.label, provider: model.connection.provider, runs: repeat, completedRuns, errors: runs.filter(r => !r.ok).map(r => r.error), passRate: possible ? total / possible : 0, cases, avgDurationMs: Math.round(runs.reduce((n, r) => n + r.durationMs, 0) / repeat) });
   }
-  return { version: 1, name: suite.name, createdAt: new Date().toISOString(), repeat, task, results };
+  return { version: 1, name: suite.name, createdAt: new Date().toISOString(), repeat, task, metadata, results };
 }
 
 const pct = rate => `${Math.round(rate * 100)}%`;

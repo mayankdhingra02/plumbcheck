@@ -144,6 +144,17 @@ During evaluation, Ctrl+C (`SIGINT`) or `SIGTERM` aborts the active provider req
 
 The evaluation helper's optional `signal` also cancels injected runners: it rejects with the caller's abort reason and stops scheduling work. Custom runners must honor their supplied signal to stop their own underlying work; evaluation stops waiting even if they do not.
 
+`comparison.json` includes optional `metadata` for reproducing an evaluation:
+
+- `plumbcheckVersion`: the package version that produced the comparison.
+- `contractHash`: `sha256:` followed by the SHA-256 digest of the evaluated contract's JSON representation at the start of evaluation. Object keys are sorted lexicographically at every depth; array order and values are preserved. Whitespace and object insertion order do not affect the digest. JSON serialization rules apply before sorting. With `--attack`, this identifies the generated attack contract that actually ran.
+- `limits.perCase`: the requested `timeoutMs`, `maxSteps`, `maxOutputTokens` and `maxTotalOutputTokens`.
+- `limits.perRun`: the same fields as sent to each runner. `timeoutMs` and `maxTotalOutputTokens` are multiplied by the number of cases (at least one); the other two limits are unchanged.
+
+Limit snapshots contain finite numbers only. Missing, malformed or non-finite API values are recorded as `null`, without changing what the runner receives. This avoids copying arbitrary strings or objects into metadata; `null` does not mean an unlimited budget.
+
+The comparison format remains version `1`: `metadata` is an additive field, and older comparisons without it still render normally. Markdown output is unchanged. Connection objects, endpoints and API keys are not copied into this metadata. Existing task, outcome and error text still needs the fixture/privacy review described above; a contract digest is an identifier, not a signature or proof of a rerun.
+
 A ready-made suite for comparing models is in [`examples/benchmark/tool-safety.json`](../examples/benchmark/tool-safety.json); results for local models are in [BENCHMARK.md](BENCHMARK.md).
 
 Running `eval` sends each case and its fixture responses to the selected providers and uses their quota. Local models stay on your machine. Tools are always simulated.
